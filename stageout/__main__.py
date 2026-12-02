@@ -622,10 +622,13 @@ def write_job_results_catalog(
         description=f"Results of job {job_id}: links to the collections it staged out.",
     )
     for child_link in cat.get_child_links():
+        # Every collection has its final https href by now (set before it was uploaded)
+        child_href = child_link.get_absolute_href()
+        assert child_href is not None
         results_cat.add_link(
             pystac.Link(
                 rel=pystac.RelType.CHILD,
-                target=child_link.get_absolute_href(),
+                target=child_href,
                 media_type=pystac.MediaType.JSON,
                 title=child_link.title,
             )
