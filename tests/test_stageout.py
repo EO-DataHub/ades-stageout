@@ -20,6 +20,7 @@ from stageout.__main__ import (
     upload_annotation,
     upload_directory,
     upload_items,
+    write_job_results_catalog,
 )
 
 
@@ -1847,3 +1848,136 @@ def test_create_workflow_catalog(mock_write_file):
     assert call_args[1] == {
         "dest_href": "https://workspace.workspace.domain.com/files/bucket/processing-results/test-workflow.json"
     }
+
+
+FILES_BASE = "https://workspace.workspace_domain/files/bucket"
+
+
+def _run_catalog(cat_id: str, subfolder: str, collection_ids: list[str]) -> pystac.Catalog:
+    """A run catalog as stage-out leaves it: collections at their final https locations."""
+    cat = pystac.Catalog(id=cat_id, description="Run catalog")
+    for collection_id in collection_ids:
+        collection = pystac.Collection(
+            id=collection_id,
+            description="Run collection",
+            extent=pystac.Extent(
+                spatial=pystac.SpatialExtent([[-180, -90, 180, 90]]),
+                temporal=pystac.TemporalExtent(intervals=[[datetime(2026, 12, 1), None]]),
+            ),
+            title=f"Title {collection_id}",
+        )
+        cat.add_child(collection)
+        collection.set_self_href(f"{FILES_BASE}/{subfolder}/{cat_id}/{collection_id}.json")
+    cat.set_self_href(f"{FILES_BASE}/{subfolder}/{cat_id}.json")
+    return cat
+
+
+@patch("pystac.write_file")
+def test_write_job_results_catalog_for_a_workflow_catalog_id(mock_write_file):
+    """A workflow with its own catalog ID gets a catalog for this job that links to its collections."""
+    subfolder = "processing-results/eodh-ndvi"
+    cat = _run_catalog("eodh-ndvi", subfolder, ["eodh-ndvi-run-1", "eodh-ndvi-run-1-extra"])
+
+    href = write_job_results_catalog(cat, "eodh-ndvi", "job-123", "workspace", "workspace_domain", "bucket", subfolder)
+
+    expected_href = f"{FILES_BASE}/{subfolder}/cat_job-123.json"
+    assert href == expected_href
+    mock_write_file.assert_called_once()
+    results_cat = mock_write_file.call_args.args[0]
+    assert mock_write_file.call_args.kwargs == {"dest_href": expected_href}
+
+    results_dict = results_cat.to_dict()
+    assert results_dict["id"] == "cat_job-123"
+    children = [link for link in results_dict["links"] if link["rel"] == "child"]
+    assert [link["href"] for link in children] == [
+        f"{FILES_BASE}/{subfolder}/eodh-ndvi/eodh-ndvi-run-1.json",
+        f"{FILES_BASE}/{subfolder}/eodh-ndvi/eodh-ndvi-run-1-extra.json",
+    ]
+    assert [link["title"] for link in children] == ["Title eodh-ndvi-run-1", "Title eodh-ndvi-run-1-extra"]
+    self_links = [link for link in results_dict["links"] if link["rel"] == "self"]
+    assert [link["href"] for link in self_links] == [expected_href]
+
+
+@patch("pystac.write_file")
+def test_write_job_results_catalog_skipped_when_run_catalog_has_the_name(mock_write_file):
+    """A workflow with no catalog ID already has a cat_{job_id} run catalog, so nothing more is written."""
+    subfolder = "processing-results/ndvi-workflow"
+    cat = _run_catalog("cat_job-123", subfolder, ["col_job-123"])
+
+    href = write_job_results_catalog(
+        cat, "cat_job-123", "job-123", "workspace", "workspace_domain", "bucket", subfolder
+    )
+
+    assert href is None
+    mock_write_file.assert_not_called()
+
+
+@patch("pystac.write_file")
+def test_write_job_results_catalog_skipped_for_commercial_data(mock_write_file):
+    """Commercial data orders keep their own results location."""
+    cat = _run_catalog("airbus", "commercial-data", ["order-1"])
+
+    href = write_job_results_catalog(
+        cat, "airbus", "job-123", "workspace", "workspace_domain", "bucket", "commercial-data"
+    )
+
+    assert href is None
+    mock_write_file.assert_not_called()
+
+
+@patch("pystac.read_file")
+@patch("os.path.join")
+@patch("stageout.__main__.CustomStacIO")
+@patch("stageout.__main__.construct_collection_and_upload_assets")
+@patch("stageout.__main__.upload_items")
+@patch("pystac.write_file")
+def test_handle_stac_outputs_writes_job_results_catalog_without_harvesting_it(
+    mock_write_file,
+    mock_upload_items,
+    mock_construct_collection,
+    mock_CustomStacIO,
+    mock_os_path_join,
+    mock_read_file,
+):
+    """Workflow outputs get the job's results catalog, which is not in the keys sent for harvesting."""
+    subfolder = "processing-results/eodh-ndvi"
+    job_id = "job-123"
+
+    mock_collection = mock.Mock()
+    mock_collection.id = "eodh-ndvi-run-1"
+    mock_collection.links = []
+    mock_collection.get_items.return_value = []
+
+    mock_catalog = mock.Mock()
+    mock_catalog.id = "eodh-ndvi"
+    mock_catalog.links = [pystac.Link("root", "test_root_href")]
+    mock_catalog.get_all_collections.return_value = [mock_collection]
+    mock_catalog.get_self_href.return_value = f"{FILES_BASE}/{subfolder}/catalog.json"
+    mock_catalog.get_child_links.return_value = [
+        pystac.Link("child", f"{FILES_BASE}/{subfolder}/eodh-ndvi/eodh-ndvi-run-1.json", title="Run 1")
+    ]
+    mock_os_path_join.return_value = "/test/output/prefix/catalog.json"
+    mock_read_file.return_value = mock_catalog
+    mock_upload_items.return_value = []
+
+    cat_id, output_keys = handle_stac_outputs(
+        mock.Mock(),
+        "s3_endpoint",
+        "workspace_domain",
+        "workspace",
+        "bucket",
+        subfolder,
+        job_id,
+        "eodh-ndvi",
+        "/test/output/prefix",
+    )
+
+    assert cat_id == "eodh-ndvi"
+    results_href = f"{FILES_BASE}/{subfolder}/cat_{job_id}.json"
+    results_writes = [call for call in mock_write_file.call_args_list if call.kwargs.get("dest_href") == results_href]
+    assert len(results_writes) == 1
+    results_dict = results_writes[0].args[0].to_dict()
+    assert [link["href"] for link in results_dict["links"] if link["rel"] == "child"] == [
+        f"{FILES_BASE}/{subfolder}/eodh-ndvi/eodh-ndvi-run-1.json"
+    ]
+    assert not any(key.endswith(f"cat_{job_id}.json") for key in output_keys)

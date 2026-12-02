@@ -28,6 +28,9 @@ OUTPUT_ROOT = os.getenv("OUTPUT_ROOT", "user")
 
 DELETE_FILES_FROM_PVC = os.getenv("DELETE_FILES_FROM_PVC", "true").lower() == "true"
 
+# Workflow outputs are staged out under this prefix. Commercial data orders use another prefix.
+PROCESSING_RESULTS_PREFIX = "processing-results"
+
 
 class CustomStacIO(DefaultStacIO):
     """Custom STAC IO class that uses boto3 to read from S3."""
@@ -580,6 +583,62 @@ def handle_current_collection(
     return files_for_harvesting
 
 
+def job_results_catalog_id(job_id: str) -> str:
+    """The ID of the catalog that holds one job's results: the run catalog ID used when a workflow sets none."""
+    return f"cat_{job_id}"
+
+
+def write_job_results_catalog(
+    cat: pystac.Catalog,
+    cat_id: str,
+    job_id: str,
+    workspace: str,
+    workspace_domain: str,
+    bucket: str,
+    subfolder: str,
+) -> str | None:
+    """
+    Writes `{subfolder}/cat_{job_id}.json`, a catalog whose children are this job's collections.
+
+    The ADES reads a job's results from this file (`StacCatalogUri` in the stage-out CWL). When the
+    workflow sets no catalog ID, the run catalog already has this name, so nothing is written. When
+    it sets its own, the run catalog can be shared with other runs of the workflow, so this file
+    points at this job's collections only. It is not harvested, so it does not appear in the
+    catalogue.
+
+    Only workflow outputs get this file. Commercial data orders keep their own results location.
+
+    Returns the file's href, or None when nothing is written.
+    """
+    if not subfolder.startswith(PROCESSING_RESULTS_PREFIX):
+        return None
+
+    results_cat_id = job_results_catalog_id(job_id)
+    if cat_id == results_cat_id:
+        return None
+
+    results_cat = pystac.Catalog(
+        id=results_cat_id,
+        description=f"Results of job {job_id}: links to the collections it staged out.",
+    )
+    for child_link in cat.get_child_links():
+        results_cat.add_link(
+            pystac.Link(
+                rel=pystac.RelType.CHILD,
+                target=child_link.get_absolute_href(),
+                media_type=pystac.MediaType.JSON,
+                title=child_link.title,
+            )
+        )
+
+    results_href = f"https://{workspace}.{workspace_domain}/files/{bucket}/{subfolder}/{results_cat_id}.json"
+    results_cat.set_self_href(results_href)
+    print(f"Upload job results catalog to {results_href}", file=sys.stderr)
+    pystac.write_file(results_cat, dest_href=results_href)
+
+    return results_href
+
+
 def handle_stac_outputs(
     s3_client: botocore.client.BaseClient,
     s3_endpoint: str,
@@ -664,6 +723,9 @@ def handle_stac_outputs(
     # Upload catalog to S3
     print(f"Upload catalog.json to {cat_href}", file=sys.stderr)
     pystac.write_file(cat, dest_href=cat_href)
+
+    # Not added to output_keys: the ADES reads it, but it is not harvested into the catalogue
+    write_job_results_catalog(cat, cat_id, job_id, workspace, workspace_domain, bucket, subfolder)
 
     file_key = create_workflow_catalog(workflow_id, subfolder, workspace, workspace_domain, bucket, cat)
     if file_key:
