@@ -29,7 +29,9 @@ OUTPUT_ROOT = os.getenv("OUTPUT_ROOT", "user")
 DELETE_FILES_FROM_PVC = os.getenv("DELETE_FILES_FROM_PVC", "true").lower() == "true"
 
 # Workflow outputs are staged out under this prefix. Commercial data orders use another prefix.
-PROCESSING_RESULTS_PREFIX = "processing-results"
+# Keep the trailing slash: the stage-out CWL's StacCatalogUri uses the same test
+# (`process.indexOf("processing-results/") === 0`), and both must agree on which runs get a job results catalog.
+PROCESSING_RESULTS_PREFIX = "processing-results/"
 
 
 class CustomStacIO(DefaultStacIO):
@@ -606,7 +608,14 @@ def write_job_results_catalog(
     points at this job's collections only. It is not harvested, so it does not appear in the
     catalogue.
 
+    The links go to the same collection files as before. A workflow that also sets a fixed
+    collection ID shares that collection with its other runs, and the latest run's version wins.
+    This is intended, so this file does not give each job its own copy.
+
     Only workflow outputs get this file. Commercial data orders keep their own results location.
+
+    When the run has no readable STAC catalog, pass an empty catalog: the file is still written,
+    with no collections, so the ADES finds it and reports an empty result.
 
     Returns the file's href, or None when nothing is written.
     """
@@ -658,12 +667,19 @@ def handle_stac_outputs(
         cat = cast(pystac.Catalog, pystac.read_file(os.path.join(output_prefix, "catalog.json")))
     except FileNotFoundError:
         print(f"Failed find STAC Catalog at {output_prefix}", file=sys.stderr)
-        return "", []
+        cat = None
     except pystac.STACTypeError:
         print("Failed to read STAC Catalog", file=sys.stderr)
-        return "", []
+        cat = None
     except json.JSONDecodeError as e:
         print(f"Failed to read STAC Catalog: {e}", file=sys.stderr)
+        cat = None
+
+    if cat is None:
+        # The ADES still reads this job's results catalog, so write it with no collections
+        write_job_results_catalog(
+            pystac.Catalog(id="", description=""), "", job_id, workspace, workspace_domain, bucket, subfolder
+        )
         return "", []
 
     # Create new catalog id
