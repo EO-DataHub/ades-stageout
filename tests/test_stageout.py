@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import datetime
 from unittest import mock
@@ -1826,6 +1827,69 @@ def test_handle_stac_outputs_stac_type_error(mock_read_file):
     mock_read_file.assert_called_once_with("/test/output/prefix/catalog.json")
 
 
+CATALOG_READ_ERRORS = [
+    FileNotFoundError,
+    pystac.STACTypeError(bad_dict={"id": "test"}, expected=pystac.Catalog),
+    json.JSONDecodeError("Expecting value", "", 0),
+]
+
+
+@pytest.mark.parametrize("read_error", CATALOG_READ_ERRORS)
+@patch("pystac.write_file")
+@patch("pystac.read_file")
+def test_handle_stac_outputs_writes_empty_job_results_catalog_when_catalog_unreadable(
+    mock_read_file, mock_write_file, read_error
+):
+    """With no readable STAC catalog, a workflow run still gets a job results catalog, with no collections."""
+    mock_read_file.side_effect = read_error
+    subfolder = "processing-results/eodh-ndvi"
+
+    result = handle_stac_outputs(
+        mock.Mock(),
+        "s3_endpoint",
+        "workspace_domain",
+        "workspace",
+        "bucket",
+        subfolder,
+        "job-123",
+        "eodh-ndvi",
+        "/test/output/prefix",
+    )
+
+    assert result == ("", [])
+    expected_href = f"{FILES_BASE}/{subfolder}/cat_job-123.json"
+    mock_write_file.assert_called_once()
+    assert mock_write_file.call_args.kwargs == {"dest_href": expected_href}
+    results_dict = mock_write_file.call_args.args[0].to_dict()
+    assert results_dict["id"] == "cat_job-123"
+    assert [link for link in results_dict["links"] if link["rel"] == "child"] == []
+
+
+@pytest.mark.parametrize("read_error", CATALOG_READ_ERRORS)
+@patch("pystac.write_file")
+@patch("pystac.read_file")
+def test_handle_stac_outputs_writes_nothing_for_commercial_data_when_catalog_unreadable(
+    mock_read_file, mock_write_file, read_error
+):
+    """Commercial data orders keep their own results location, so nothing is written."""
+    mock_read_file.side_effect = read_error
+
+    result = handle_stac_outputs(
+        mock.Mock(),
+        "s3_endpoint",
+        "workspace_domain",
+        "workspace",
+        "bucket",
+        "commercial-data",
+        "job-123",
+        "airbus",
+        "/test/output/prefix",
+    )
+
+    assert result == ("", [])
+    mock_write_file.assert_not_called()
+
+
 @patch("pystac.write_file")
 def test_create_workflow_catalog(mock_write_file):
     # Configure mocks
@@ -1920,6 +1984,18 @@ def test_write_job_results_catalog_skipped_for_commercial_data(mock_write_file):
     href = write_job_results_catalog(
         cat, "airbus", "job-123", "workspace", "workspace_domain", "bucket", "commercial-data"
     )
+
+    assert href is None
+    mock_write_file.assert_not_called()
+
+
+@pytest.mark.parametrize("subfolder", ["processing-results", "processing-results-old/eodh-ndvi"])
+@patch("pystac.write_file")
+def test_write_job_results_catalog_skipped_outside_processing_results_folder(mock_write_file, subfolder):
+    """Only subfolders under processing-results/ get the file, as in the stage-out CWL's StacCatalogUri."""
+    cat = _run_catalog("eodh-ndvi", subfolder, ["eodh-ndvi-run-1"])
+
+    href = write_job_results_catalog(cat, "eodh-ndvi", "job-123", "workspace", "workspace_domain", "bucket", subfolder)
 
     assert href is None
     mock_write_file.assert_not_called()
